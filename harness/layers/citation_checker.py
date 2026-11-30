@@ -59,7 +59,20 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers import (
+    MIN_CLAIM_CHARS,
+    collect_citations,
+    norm_lines,
+    norm_text,
+    observed_doc_lines,
+    retrieved_doc_ids,
+)
 from harness.middleware import Middleware
+
+
+def _line_supports(lines: list[str], normed_text: str) -> bool:
+    """Kiểm tra text đã chuẩn hoá nằm trọn trong một dòng của doc."""
+    return any(normed_text in line for line in lines)
 
 
 class CitationChecker(Middleware):
@@ -68,16 +81,56 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict) or ctx.corpus is None:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_norm_lines = norm_lines(observed)
+        observed_docs = observed_doc_lines(ctx.corpus, observed)
+        observed_by_id = dict(observed_docs)
+
+        fallback_docs = [
+            (doc.doc_id, norm_lines(doc.body))
+            for doc in ctx.corpus.docs
+            if doc.doc_id in retrieved_doc_ids(ctx) and doc.doc_id not in observed_by_id
+        ]
+        fallback_by_id = dict(fallback_docs)
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str):
+                continue
+            normed = norm_text(text)
+            if len(normed) < MIN_CLAIM_CHARS:
+                continue
+
+            doc_id = claim.get("doc_id")
+            if isinstance(doc_id, str):
+                if doc_id in observed_by_id and _line_supports(observed_by_id[doc_id], normed):
+                    continue
+                if (
+                    doc_id in fallback_by_id
+                    and _line_supports(observed_norm_lines, normed)
+                    and _line_supports(fallback_by_id[doc_id], normed)
+                ):
+                    continue
+
+            matched_id = next(
+                (cid for cid, lines in observed_docs if _line_supports(lines, normed)),
+                None,
+            )
+            if matched_id is None and _line_supports(observed_norm_lines, normed):
+                matched_id = next(
+                    (cid for cid, lines in fallback_docs if _line_supports(lines, normed)),
+                    None,
+                )
+            if matched_id is not None:
+                claim["doc_id"] = matched_id
+
+        report["citations"] = collect_citations(claims)
+        return report
