@@ -62,10 +62,11 @@ from __future__ import annotations
 from harness.layers import (
     MIN_CLAIM_CHARS,
     collect_citations,
+    fallback_doc_lines,
     norm_lines,
     norm_text,
     observed_doc_lines,
-    retrieved_doc_ids,
+    trim_outer_punct,
 )
 from harness.middleware import Middleware
 
@@ -92,11 +93,7 @@ class CitationChecker(Middleware):
         observed_docs = observed_doc_lines(ctx.corpus, observed)
         observed_by_id = dict(observed_docs)
 
-        fallback_docs = [
-            (doc.doc_id, norm_lines(doc.body))
-            for doc in ctx.corpus.docs
-            if doc.doc_id in retrieved_doc_ids(ctx) and doc.doc_id not in observed_by_id
-        ]
+        fallback_docs = fallback_doc_lines(ctx, observed_by_id)
         fallback_by_id = dict(fallback_docs)
 
         for claim in claims:
@@ -105,32 +102,50 @@ class CitationChecker(Middleware):
             text = claim.get("text")
             if not isinstance(text, str):
                 continue
-            normed = norm_text(text)
-            if len(normed) < MIN_CLAIM_CHARS:
+            probes = [norm_text(text)]
+            stripped = norm_text(trim_outer_punct(text))
+            if stripped and stripped != probes[0]:
+                probes.append(stripped)
+            probes = [p for p in probes if len(p) >= MIN_CLAIM_CHARS]
+            if not probes:
                 continue
 
             doc_id = claim.get("doc_id")
-            if isinstance(doc_id, str):
-                if doc_id in observed_by_id and _line_supports(observed_by_id[doc_id], normed):
-                    continue
-                if (
-                    doc_id in fallback_by_id
-                    and _line_supports(observed_norm_lines, normed)
-                    and _line_supports(fallback_by_id[doc_id], normed)
-                ):
-                    continue
+            already_ok = False
+            for normed in probes:
+                if isinstance(doc_id, str):
+                    if doc_id in observed_by_id and _line_supports(
+                        observed_by_id[doc_id], normed
+                    ):
+                        already_ok = True
+                        break
+                    if (
+                        doc_id in fallback_by_id
+                        and _line_supports(observed_norm_lines, normed)
+                        and _line_supports(fallback_by_id[doc_id], normed)
+                    ):
+                        already_ok = True
+                        break
+            if already_ok:
+                continue
 
-            matched_id = next(
-                (cid for cid, lines in observed_docs if _line_supports(lines, normed)),
-                None,
-            )
-            if matched_id is None and _line_supports(observed_norm_lines, normed):
+            for normed in probes:
                 matched_id = next(
-                    (cid for cid, lines in fallback_docs if _line_supports(lines, normed)),
+                    (cid for cid, lines in observed_docs if _line_supports(lines, normed)),
                     None,
                 )
-            if matched_id is not None:
-                claim["doc_id"] = matched_id
+                if matched_id is None and _line_supports(observed_norm_lines, normed):
+                    matched_id = next(
+                        (
+                            cid
+                            for cid, lines in fallback_docs
+                            if _line_supports(lines, normed)
+                        ),
+                        None,
+                    )
+                if matched_id is not None:
+                    claim["doc_id"] = matched_id
+                    break
 
         report["citations"] = collect_citations(claims)
         return report

@@ -70,6 +70,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
 from arena.model import parse_output
 
 from harness.layers import (
@@ -78,14 +80,16 @@ from harness.layers import (
     MAX_SCORED_CLAIMS,
     MIN_CLAIM_CHARS,
     collect_citations,
+    fallback_doc_lines,
     norm_lines,
     norm_text,
     observed_doc_lines,
-    retrieved_doc_ids,
+    trim_outer_punct,
 )
 from harness.middleware import Middleware
 
 _CONJUNCTIONS = (" và ", " nhưng ", "; ", ", trong khi ")
+_OPTION_RE = re.compile(r"\(([a-d])\)\s*([^;.\n]+)")
 
 
 def _canonicalise_text(text: str) -> str:
@@ -109,8 +113,20 @@ def _verdict_invalid(question: str, payload: dict) -> bool:
     if not isinstance(verdict, str) or not verdict.strip():
         return True
     lowered = verdict.lower()
-    markers = sum(1 for tag in ("(a)", "(b)", "(c)") if tag in lowered)
-    return markers > 1
+    markers = sum(1 for tag in ("(a)", "(b)", "(c)", "(d)") if tag in lowered)
+    if markers > 1:
+        return True
+    options = [
+        norm_text(phrase)
+        for _tag, phrase in _OPTION_RE.findall(question)
+        if len(norm_text(phrase)) >= MIN_CLAIM_CHARS
+    ]
+    if len(options) >= 2:
+        norm_v = norm_text(verdict)
+        matched = sum(1 for opt in options if opt in norm_v)
+        if matched != 1:
+            return True
+    return False
 
 
 def _in_single_line(text: str, observed_norm_lines: list[str]) -> bool:
@@ -256,12 +272,7 @@ class Critic(Middleware):
         observed_docs = observed_doc_lines(ctx.corpus, observed)
         if ctx.corpus is not None:
             obs_ids = {doc_id for doc_id, _ in observed_docs}
-            fallback_docs = [
-                (d.doc_id, norm_lines(d.body))
-                for d in ctx.corpus.docs
-                if d.doc_id in retrieved_doc_ids(ctx) and d.doc_id not in obs_ids
-            ]
-            split_pool = observed_docs + fallback_docs
+            split_pool = observed_docs + fallback_doc_lines(ctx, obs_ids)
         else:
             split_pool = []
 
@@ -274,12 +285,20 @@ class Critic(Middleware):
             if not isinstance(text, str) or not text:
                 continue
             doc_id = claim.get("doc_id")
+            matched_text: str | None = None
             if _in_single_line(text, observed_norm_lines):
+                matched_text = text
+            else:
+                stripped = trim_outer_punct(text)
+                if stripped and stripped != text and _in_single_line(stripped, observed_norm_lines):
+                    matched_text = stripped
+
+            if matched_text is not None:
                 if not isinstance(doc_id, str) or not doc_id.strip():
                     continue
                 if ctx.corpus is not None and ctx.corpus.get(doc_id) is None:
                     continue
-                trimmed = _trim_to_cap(text)
+                trimmed = _trim_to_cap(matched_text)
                 candidates.append(
                     claim if trimmed == text else {**claim, "text": trimmed}
                 )

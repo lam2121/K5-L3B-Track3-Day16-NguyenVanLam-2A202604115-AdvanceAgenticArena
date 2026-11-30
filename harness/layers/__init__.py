@@ -13,6 +13,7 @@ MAX_CLAIMS_PER_DOC = 4
 MAX_SCORED_CLAIMS = 10
 
 _SEARCH_DOC_RE = re.compile(r'"doc_id"\s*:\s*"(doc-\d{4})"')
+_OUTER_STRIP_CHARS = " \t\"“”'«».,;:!?…"
 
 
 def norm_text(text: str) -> str:
@@ -23,6 +24,11 @@ def norm_text(text: str) -> str:
 def norm_lines(text: str) -> list[str]:
     """Return normalised non-empty lines from a block of text."""
     return [norm_text(line) for line in text.splitlines() if line.strip()]
+
+
+def trim_outer_punct(text: str) -> str:
+    """Strip outer quote marks/trailing punctuation while keeping a strict substring."""
+    return text.strip(_OUTER_STRIP_CHARS)
 
 
 def observed_doc_lines(corpus, observed: str) -> list[tuple[str, list[str]]]:
@@ -51,6 +57,18 @@ def retrieved_doc_ids(ctx) -> set[str]:
             if isinstance(doc_id, str) and doc_id:
                 ids.add(doc_id)
     return ids
+
+
+def fallback_doc_lines(ctx, exclude_ids: set[str] | dict) -> list[tuple[str, list[str]]]:
+    """Return (doc_id, normalised_lines) for retrieved docs not in exclude_ids."""
+    if ctx.corpus is None:
+        return []
+    retrieved = retrieved_doc_ids(ctx)
+    return [
+        (doc.doc_id, norm_lines(doc.body))
+        for doc in ctx.corpus.docs
+        if doc.doc_id in retrieved and doc.doc_id not in exclude_ids
+    ]
 
 
 def collect_citations(claims: list) -> list[str]:

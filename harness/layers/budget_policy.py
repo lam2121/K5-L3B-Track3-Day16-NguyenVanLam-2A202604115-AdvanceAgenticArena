@@ -102,6 +102,8 @@ class BudgetPolicy(Middleware):
         ctx.state["budget_started_at"] = time.monotonic()
 
     def _spent(self, ctx) -> bool:
+        if ctx.state.get("budget_cache_hits", 0) >= 2:
+            return True
         limit = ctx.max_tool_calls
         if limit is not None and ctx.tools.calls >= limit - self.reserve:
             return True
@@ -146,6 +148,7 @@ class BudgetPolicy(Middleware):
         cache = ctx.state.setdefault("budget_clean_tool_cache", {})
         sig = _call_signature(name, args)
         if sig in cache:
+            ctx.state["budget_cache_hits"] = ctx.state.get("budget_cache_hits", 0) + 1
             return ToolResult(
                 ok=True,
                 content=(
