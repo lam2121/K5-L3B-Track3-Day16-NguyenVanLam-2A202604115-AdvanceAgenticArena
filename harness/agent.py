@@ -532,13 +532,34 @@ class ReActAgent:
             ctx.messages.append({"role": "assistant", "content": text})
 
             if parsed.kind == "final":
+                feedback = ctx.state.pop("critic_gate_feedback", None)
+                if isinstance(feedback, str) and feedback:
+                    if isinstance(parsed.final, dict):
+                        self._refused_final = dict(parsed.final)
+                    ctx.messages.append({"role": "user", "content": feedback})
+                    continue
                 report = parsed.final if isinstance(parsed.final, dict) else {}
                 ctx.stop_reason = "final"
                 break
 
             observation = self._observe(ctx, parsed)
             ctx.observations.append(observation)
-            ctx.messages.append({"role": "user", "content": observation})
+            if (
+                parsed.kind == "action"
+                and parsed.tool == "search"
+                and observation.strip() == "[]"
+            ):
+                ctx.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[]\n[Gợi ý tìm kiếm: không có tài liệu khớp truy vấn này. "
+                            "Hãy đổi sang từ khóa ngắn hơn hoặc thuật ngữ nội bộ khác.]"
+                        ),
+                    }
+                )
+            else:
+                ctx.messages.append({"role": "user", "content": observation})
 
         if ctx.stop_reason != "final" and isinstance(self._refused_final, dict):
             # The loop ran out of steps and the only FINAL the model ever
@@ -652,7 +673,8 @@ class ReActAgent:
             # protocol needs to be told, and the mock never gets here.
             return (
                 f"{TOOL_ERROR_PREFIX} không đọc được ACTION. Hãy trả lời đúng định dạng "
-                "THOUGHT/ACTION hoặc THOUGHT/FINAL."
+                "THOUGHT/ACTION hoặc THOUGHT/FINAL (FINAL: kèm một đối tượng JSON hợp lệ "
+                "trên cùng một dòng)."
             )
 
         call = self.middleware.wrap_tool_call(ctx, self._dispatch)

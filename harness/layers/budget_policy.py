@@ -64,8 +64,11 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import FINALIZE_SENTINEL
-from arena.tools import ToolResult  # noqa: F401  (dùng trong phần TODO)
+import json
+import time
+
+from arena.model import FINALIZE_SENTINEL, is_degraded
+from arena.tools import ToolResult
 
 from harness.middleware import Middleware
 
@@ -78,27 +81,50 @@ NUDGE = (
 )
 
 
+def _call_signature(name: str, args: dict) -> str:
+    """Tạo khóa ổn định cho cặp (tên công cụ, tham số) để phát hiện lặp."""
+    try:
+        encoded = json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        encoded = repr(args)
+    return f"{name}:{encoded}"
+
+
 class BudgetPolicy(Middleware):
-    """Ép mô hình chốt FINAL ngay khi ngân sách công cụ đã tiêu hết."""
+    """Ép mô hình chốt FINAL khi chạm ngưỡng ngân sách và chặn gọi lặp vô ích."""
 
     name = "budget_policy"
 
     def __init__(self, reserve: int = DEFAULT_RESERVE) -> None:
         self.reserve = max(0, int(reserve))
 
+    def before_agent(self, ctx) -> None:
+        ctx.state["budget_started_at"] = time.monotonic()
+
     def _spent(self, ctx) -> bool:
         limit = ctx.max_tool_calls
         if limit is not None and ctx.tools.calls >= limit - self.reserve:
             return True
-        max_tokens = ctx.budget.get("max_tokens")
-        if (
-            not isinstance(max_tokens, bool)
-            and isinstance(max_tokens, (int, float))
-            and max_tokens > 0
-            and ctx.tools.calls >= 4
-            and ctx.state.get("budget_tokens_used", 0) >= max_tokens * 0.90
-        ):
-            return True
+        if ctx.tools.calls >= 4:
+            max_tokens = ctx.budget.get("max_tokens")
+            if (
+                not isinstance(max_tokens, bool)
+                and isinstance(max_tokens, (int, float))
+                and max_tokens > 0
+                and ctx.state.get("budget_tokens_used", 0) >= max_tokens * 0.90
+            ):
+                return True
+        if ctx.tools.calls >= 2:
+            max_seconds = ctx.budget.get("max_seconds")
+            started_at = ctx.state.get("budget_started_at")
+            if (
+                not isinstance(max_seconds, bool)
+                and isinstance(max_seconds, (int, float))
+                and max_seconds > 0
+                and isinstance(started_at, (int, float))
+                and (time.monotonic() - started_at) >= max_seconds * 0.75
+            ):
+                return True
         return False
 
     def before_model(self, ctx, messages):
@@ -114,6 +140,22 @@ class BudgetPolicy(Middleware):
         return response
 
     def wrap_tool_call(self, ctx, call, name, args):
-        if not self._spent(ctx):
-            return call(name, args)
-        return ToolResult(ok=False, content="", error="Đã hết ngân sách gọi công cụ")
+        if self._spent(ctx):
+            return ToolResult(ok=False, content="", error="Đã hết ngân sách gọi công cụ")
+
+        cache = ctx.state.setdefault("budget_clean_tool_cache", {})
+        sig = _call_signature(name, args)
+        if sig in cache:
+            return ToolResult(
+                ok=True,
+                content=(
+                    f"[Đã gọi {name} với cùng tham số ở lượt trước; không tiêu thêm "
+                    "ngân sách. Hãy đổi truy vấn khác hoặc viết FINAL ngay.]\n"
+                    f"{cache[sig]}"
+                ),
+            )
+
+        result = call(name, args)
+        if result.ok and isinstance(result.content, str) and not is_degraded(result.content):
+            cache[sig] = result.content
+        return result

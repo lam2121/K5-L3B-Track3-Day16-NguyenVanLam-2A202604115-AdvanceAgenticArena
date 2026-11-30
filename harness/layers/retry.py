@@ -61,7 +61,9 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import is_degraded  # noqa: F401  (dùng trong phần TODO)
+import time
+
+from arena.model import RealModelError, is_degraded
 
 from harness.middleware import Middleware
 
@@ -71,17 +73,24 @@ DEFAULT_MAX_ATTEMPTS = 3
 #: Số lượt để dành cho `submit` mà agent vẫn còn phải gọi.
 DEFAULT_RESERVE = 1
 
-
 #: Lỗi tất định không do chập chờn — thử lại chỉ làm tốn ngân sách.
 _PERMANENT_ERRORS = ("doc not found:", "invalid expression:", "unknown tool:")
+_NON_RETRYABLE_HTTP = ("HTTP Error 400", "HTTP Error 401", "HTTP Error 403", "HTTP Error 404")
 
 
 def _is_permanent_error(error: str | None) -> bool:
     return isinstance(error, str) and error.startswith(_PERMANENT_ERRORS)
 
 
+def _is_transient_model_error(exc: RealModelError) -> bool:
+    msg = str(exc)
+    return "Gọi endpoint thất bại (" in msg and not any(
+        code in msg for code in _NON_RETRYABLE_HTTP
+    )
+
+
 class Retry(Middleware):
-    """Gọi lại một lượt công cụ trả về kết quả hỏng hoặc suy giảm."""
+    """Gọi lại công cụ hỏng/suy giảm và thử lại 1 lần khi endpoint gặp lỗi tạm thời."""
 
     name = "retry"
 
@@ -92,6 +101,16 @@ class Retry(Middleware):
     ) -> None:
         self.max_attempts = max(1, int(max_attempts))
         self.reserve = max(0, int(reserve))
+
+    def wrap_model_call(self, ctx, call, messages):
+        try:
+            return call(messages)
+        except RealModelError as exc:
+            if not _is_transient_model_error(exc):
+                raise
+            ctx.state["model_retry_attempts"] = ctx.state.get("model_retry_attempts", 0) + 1
+            time.sleep(0.25)
+            return call(messages)
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)

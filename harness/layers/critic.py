@@ -70,6 +70,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from arena.model import parse_output
+
 from harness.layers import (
     MAX_CLAIM_CHARS,
     MAX_CLAIMS_PER_DOC,
@@ -84,6 +86,31 @@ from harness.layers import (
 from harness.middleware import Middleware
 
 _CONJUNCTIONS = (" và ", " nhưng ", "; ", ", trong khi ")
+
+
+def _canonicalise_text(text: str) -> str:
+    try:
+        from arena.scorer import _canonicalise_output
+
+        return _canonicalise_output(text)
+    except Exception:
+        return text
+
+
+def _needs_verdict(question: str) -> bool:
+    q = question.lower()
+    return '"verdict"' in q or ("verdict" in q and "(a)" in q and "(b)" in q)
+
+
+def _verdict_invalid(question: str, payload: dict) -> bool:
+    if not _needs_verdict(question):
+        return False
+    verdict = payload.get("verdict")
+    if not isinstance(verdict, str) or not verdict.strip():
+        return True
+    lowered = verdict.lower()
+    markers = sum(1 for tag in ("(a)", "(b)", "(c)") if tag in lowered)
+    return markers > 1
 
 
 def _in_single_line(text: str, observed_norm_lines: list[str]) -> bool:
@@ -151,6 +178,71 @@ class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
     name = "critic"
+
+    def after_model(self, ctx, response):
+        """Completion gate: cho mô hình cơ hội tự sửa FINAL lỗi khi còn ngân sách."""
+        limit = ctx.max_tool_calls
+        if limit is not None and ctx.tools.calls >= limit - 1:
+            return response
+        if ctx.state.get("critic_gate_count", 0) >= 2:
+            return response
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text:
+            return response
+        parsed = parse_output(_canonicalise_text(text))
+        if parsed.kind != "final" or not isinstance(parsed.final, dict):
+            return response
+        payload = parsed.final
+
+        if (
+            ctx.tools.calls == 0
+            and (limit is None or limit >= 2)
+            and not ctx.state.get("critic_gate_zero_tool")
+        ):
+            ctx.state["critic_gate_zero_tool"] = True
+            ctx.state["critic_gate_count"] = ctx.state.get("critic_gate_count", 0) + 1
+            ctx.state["critic_gate_feedback"] = (
+                "Bạn chưa gọi công cụ search hoặc fetch_doc nào. Không được kết luận "
+                "trước khi tra cứu tài liệu. Hãy gọi ACTION search ngay bây giờ."
+            )
+            return response
+
+        if _verdict_invalid(ctx.question, payload) and not ctx.state.get(
+            "critic_gate_verdict"
+        ):
+            ctx.state["critic_gate_verdict"] = True
+            ctx.state["critic_gate_count"] = ctx.state.get("critic_gate_count", 0) + 1
+            ctx.state["critic_gate_feedback"] = (
+                'Câu hỏi yêu cầu ghi ĐÚNG MỘT câu kết luận vào khóa "verdict" của '
+                "đối tượng JSON FINAL (chỉ một phương án, không nêu hai phương án). "
+                'Hãy sửa lại FINAL và bổ sung khóa "verdict".'
+            )
+            return response
+
+        if (
+            payload.get("abstain") is not True
+            and (limit is None or ctx.tools.calls < limit - 2)
+            and not ctx.state.get("critic_gate_grounding")
+        ):
+            raw_claims = payload.get("claims")
+            claims = raw_claims if isinstance(raw_claims, list) else []
+            observed_norm_lines = norm_lines(ctx.observed_text)
+            has_grounded = any(
+                isinstance(c, dict)
+                and isinstance(c.get("text"), str)
+                and _in_single_line(c["text"], observed_norm_lines)
+                for c in claims
+            )
+            if not has_grounded:
+                ctx.state["critic_gate_grounding"] = True
+                ctx.state["critic_gate_count"] = ctx.state.get("critic_gate_count", 0) + 1
+                ctx.state["critic_gate_feedback"] = (
+                    "Kiểm tra hoàn tất: chưa có claim nào trong FINAL khớp nguyên văn "
+                    "nằm gọn TRONG MỘT DÒNG của tài liệu đã đọc bằng fetch_doc. Hãy đọc "
+                    "lại và chép nguyên văn một dòng hỗ trợ (hoặc search bằng từ khóa khác "
+                    "nếu chưa tìm thấy tài liệu đúng) rồi trả lại FINAL."
+                )
+        return response
 
     def after_agent(self, ctx, report):
         if not isinstance(report, dict):
